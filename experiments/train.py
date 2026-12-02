@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vtt import config as C  # noqa: E402
 from experiments.data import PROTOCOLS, TASKS, Augment, Preprocess, WindowData, channel_keep, iterate_batches  # noqa: E402
 from experiments.models import MODELS, build_model, coral_predict, coral_targets, n_params  # noqa: E402
+from experiments.traj_source import SourcePrep  # noqa: E402
 from experiments import internal_folds as IF  # noqa: E402
 
 EXP_ROOT = Path(C.DATA_ROOT) / "experiments"
@@ -403,7 +404,7 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
         select_on: str = "val_window_f1", fixed_epochs: int | None = None, decision: str = "softmax", adv_lambda: float = 0.0,
         dro: bool = False, eval_test: bool = True, predict_train: bool = False, save_emb: bool = False, limit_train: int = 0,
         recipe_id: str = "", limit_val: int = 0, ckpt_dir: Path | None = None, include_hybrids: bool = False,
-        channels: list[str] | str | None = None, tag_prefix: str | None = None, **hp) -> dict:
+        channels: list[str] | str | None = None, tag_prefix: str | None = None, source=None, **hp) -> dict:
     """Train one configuration and write its results JSON (+ npz predictions); returns the result dict.
 
     aux: heads joined by "+" out of cls / coral / fp / mass / pt4; sampling: class | class_model (model-balanced inside
@@ -423,7 +424,10 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
     channels (opt-in, comma string or list of channel names): every channel outside the list is set to NaN, i.e. to the
     missing value 0, on train, validation and test (Preprocess / Augment `keep`); the list is stored as cfg["channels"]
     in the checkpoint and the results JSON (absent / None = every channel, the default). tag_prefix replaces the split
-    column at the front of the tag (run_paths)."""
+    column at the front of the tag (run_paths). source (opt-in, e.g. experiments.traj_source.TrajSource): a transform of
+    the raw window applied before the pre-processing, `source(x, train=True)` on training batches and `source(x,
+    train=False)` on every evaluation; its `adjust_stats` corrects the normalisation statistics of the channels it
+    rebuilds and its `config()` is stored as `source` in the checkpoint and the results JSON."""
     cfg = dict(DEFAULTS)
     cfg["lr"] = LR_BY_MODEL.get(model_name, cfg["lr"])
     cfg.update({k: v for k, v in hp.items() if v is not None})
@@ -518,7 +522,12 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
     if adv_lambda > 0:
         heads["dom"] = n_models
     mean, std = data.norm_stats(tr, seed=seed)
+    if source is not None:
+        mean, std = source.adjust_stats(data, tr, mean, std, seed=seed)
+        source = source.to(device)
     prep = Preprocess(mean, std, data.clip_lo, data.clip_hi, keep=keep).to(device)
+    prep_eval = prep if source is None else SourcePrep(source, prep)
+    source_cfg = source.config() if source is not None else None
     model = build_model(model_name, len(data.channels), k, d=cfg["d"], n_layers=cfg["n_layers"], dropout=cfg["dropout"],
                         heads=heads or None).to(device)
     use_all = bool(heads)
@@ -534,7 +543,8 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
         f"class_counts={np.bincount(y_all[tr][y_all[tr] >= 0], minlength=k).tolist()} extra={n_extra} aux={'+'.join(aux_parts)} sampling={sampling} "
         f"augment={augment or '-'} decision={decision} select_on={select_on}"
         + (f" fold={fold} heldout_models={len(heldout)}" if fold is not None else "")
-        + (f" channels={int(keep.sum())}/{len(data.channels)}" if keep is not None else ""))
+        + (f" channels={int(keep.sum())}/{len(data.channels)}" if keep is not None else "")
+        + (f" source={source_cfg['kind']}" if source_cfg else ""))
 
     # ---- optimisation
     opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["wd"], betas=(0.9, 0.98))
@@ -555,7 +565,10 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
         tot_loss = n_seen = 0
         part_sum: dict[str, float] = {}
         for b in iterate_batches(tr, cfg["batch"], rng=rng, weights=w_tr):
-            x = prep(data.batch(b).to(device, non_blocking=True))
+            xb = data.batch(b).to(device, non_blocking=True)
+            if source is not None:
+                xb = source(xb, train=True)
+            x = prep(xb)
             targets = {"y": to_device(y_all, b)}
             if use_all:
                 targets.update(log_fp=to_device(aux_all["log_fp"], b), fp_mask=to_device(aux_all["fp_mask"], b),
@@ -581,7 +594,7 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
             for kk, v in parts.items():
                 part_sum[kk] = part_sum.get(kk, 0.0) + v * len(b)
         parts_epoch = {kk: v / max(1, n_seen) for kk, v in part_sum.items()}
-        pred_va = predict(model, prep, data, va, device, cfg["eval_batch"], amp, fp_stats, mass_stats)
+        pred_va = predict(model, prep_eval, data, va, device, cfg["eval_batch"], amp, fp_stats, mass_stats)
         sigma = _fp_sigma(pred_va, log_fp_nat[va], aux_all["fp_mask"][va])
         probs_va = decide(pred_va, decision, sigma)
         f1 = macro_f1(y_all[va], probs_va.argmax(1), k)
@@ -604,10 +617,11 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
     model.load_state_dict(best["state"])
     torch.save(dict(state=best["state"], mean=mean, std=std, cfg=cfg, task=task, split_col=split_col, model=model_name,
                     channels=data.channels, classes=classes, heads=heads, aux="+".join(aux_parts), recipe_id=recipe_id, fold=fold,
-                    fp_stats=fp_stats, mass_stats=mass_stats, fp_sigma=best["sigma"], decision=decision), ckpt_dir / f"{tag}.pt")
+                    fp_stats=fp_stats, mass_stats=mass_stats, fp_sigma=best["sigma"], decision=decision, source=source_cfg),
+               ckpt_dir / f"{tag}.pt")
 
     # ---- validation (official split or the fold's held-out models)
-    pred_va = predict(model, prep, data, va, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
+    pred_va = predict(model, prep_eval, data, va, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
     sigma = _fp_sigma(pred_va, log_fp_nat[va], aux_all["fp_mask"][va])
     probs_va = decide(pred_va, decision, sigma)
     val_metrics = metrics(y_all[va], probs_va.argmax(1), classes)
@@ -626,7 +640,7 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
     # ---- evaluation on every protocol (all protocols are subsets of test_full)
     res_prot, res_drive, res_unit = {}, {}, {}
     if eval_test:
-        pred_te = predict(model, prep, data, te, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
+        pred_te = predict(model, prep_eval, data, te, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
         p_te = decide(pred_te, decision, sigma)
         pos = {int(i): j for j, i in enumerate(te)}
         prot_idx, prot_p = {}, {}
@@ -644,7 +658,7 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
     if fold is not None:
         np.savez_compressed(out_dir / f"{tag}_oof.npz", **npz_payload(pred_va, va, probs_va))
     if predict_train:
-        pred_tr = predict(model, prep, data, tr, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
+        pred_tr = predict(model, prep_eval, data, tr, device, cfg["eval_batch"], amp, fp_stats, mass_stats, with_emb=save_emb)
         np.savez_compressed(out_dir / f"{tag}_trainprobs.npz", **npz_payload(pred_tr, tr, decide(pred_tr, decision, sigma)))
 
     result = dict(tag=tag, task=task, split_col=split_col, model=model_key, arch=model_name, seed=seed, n_params=n_params(model), cfg=cfg,
@@ -656,7 +670,7 @@ def run(task: str, split_col: str, model_name: str, seed: int = 0, data: WindowD
                   augment=augment, select_on=select_on, fixed_epochs=fixed_epochs, adv_lambda=adv_lambda, dro=bool(dro),
                   eval_test=bool(eval_test), limit_train=int(limit_train), fp_sigma=sigma, heldout_models=heldout,
                   best_select_metric=best["metric"], include_hybrids=bool(include_hybrids), n_train_extra=n_extra,
-                  channels=channels)
+                  channels=channels, source=source_cfg)
     (out_dir / f"{tag}.json").write_text(json.dumps(result, indent=1))
     msg = f"[{tag}] DONE best_epoch={best['epoch'] + 1} val_f1={val_metrics['macro_f1']:.4f} val_drive_f1={inner['drive_full']['macro_f1']:.4f}"
     if eval_test:

@@ -148,7 +148,9 @@ Classifiers that use the official channels only (hand-crafted window statistics 
 boosting; a one-dimensional ResNet, a bidirectional GRU, a Transformer encoder and Mamba state-space models) are reported with
 their code in `experiments/RESULTS.md` of the code repository, under exactly these protocols and split schemes. They
 are reference points for the two tasks, not a leaderboard. Reduced-input variants of the recipe-trained bi-GRU (size)
-and one-dimensional ResNet (BEV vs ICE), including a pedal-flag ablation, are in `experiments/transfer/VARIANTS.md`.
+and one-dimensional ResNet (BEV vs ICE), including a pedal-flag ablation, are in `experiments/transfer/VARIANTS.md`;
+variants trained on inputs rebuilt from the speed alone, for sources that provide nothing else, are in
+`experiments/TRAJ.md`.
 
 ## Files
 
@@ -233,6 +235,11 @@ A window is `eligible` when it has {{n_samples}} consecutive samples, no gap, an
   margin over chance and fits the training car models instead, while speed, acceleration and the standstill flag alone
   keep most of it (`experiments/transfer/VARIANTS.md` of the code repository). When a BEV vs ICE claim rests on
   vehicle motion alone, report results without the pedal flags, with the speed-only variant as the reference.
+* **Speed-only use outside the vehicle.** The speed-only variant reads the vehicle's own acceleration estimate (the
+  acceleration channel), which a roadside or probe source does not have; with the acceleration derived from the speed it
+  loses most of its BEV recall. Models trained on inputs rebuilt from the speed alone keep most of the BEV vs ICE accuracy at ten
+  samples per second and lose several points at one sample per second; the size class is not readable from the speed
+  alone on held-out car models (`experiments/TRAJ.md` of the code repository).
 * **Quantization and sampling.** Signal resolution and the exact sample clock differ by make; tables are indexed by
   sample, not by a fixed clock, and `t_s` is nominal.
 * **Region and software confounds.** `region`, `software_era`, `device_type`, `pose_source` and the lead source are

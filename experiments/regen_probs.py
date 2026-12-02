@@ -56,7 +56,8 @@ def load_checkpoint(path: Path, device: torch.device) -> tuple[torch.nn.Module, 
     """Rebuild the network of a checkpoint (with its auxiliary heads, `heads`, when it has them), load its weights (strict;
     the non-strict fallback prints key counts) and its pre-processing; returns (model in eval mode on `device`, prep,
     checkpoint dict). A reduced-input checkpoint (cfg["channels"], experiments.train.run(channels=...)) gets the same
-    channel mask in its Preprocess, so the channels it never saw stay the missing value 0."""
+    channel mask in its Preprocess, so the channels it never saw stay the missing value 0. A checkpoint trained with a
+    source transform (`source`, experiments.traj_source) gets that transform in evaluation mode in front of it."""
     ck = torch.load(Path(path), map_location="cpu", weights_only=False)
     cfg = ck["cfg"]
     model = build_model(ck["model"], len(ck["channels"]), len(ck["classes"]), d=cfg["d"], n_layers=cfg["n_layers"],
@@ -70,6 +71,9 @@ def load_checkpoint(path: Path, device: torch.device) -> tuple[torch.nn.Module, 
     lo, hi = clip_bounds(list(ck["channels"]))
     keep = channel_keep(list(ck["channels"]), cfg["channels"]) if cfg.get("channels") else None
     prep = Preprocess(np.asarray(ck["mean"], dtype=np.float32), np.asarray(ck["std"], dtype=np.float32), lo, hi, keep=keep).to(device)
+    if ck.get("source"):                              # trajectory-grade checkpoint: its inputs are rebuilt from the speed first
+        from experiments.traj_source import SourcePrep, TrajSource
+        prep = SourcePrep(TrajSource.from_config(list(ck["channels"]), ck["source"]).to(device), prep)
     return model.to(device).eval(), prep, ck
 
 

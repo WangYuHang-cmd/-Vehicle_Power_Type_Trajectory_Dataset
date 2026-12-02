@@ -163,6 +163,12 @@ classifiers and protocols as the plain statistics (`llm_features_eval.py`).
 from 93.0 to 65.0 drive-level macro-F1 because the network then fits the training car models, while speed, acceleration
 and standstill alone keep 88.1 (91.0 per vehicle). The zero-shot transfer study on public datasets is in
 `experiments/transfer/RESULTS.md`.
+`experiments/TRAJ.md` asks what a speed trace alone supports (`experiments/traj_source.py`, `traj_variants.py`,
+`traj_eval.py`). The speed-only variant above reads the CAN acceleration estimate and loses most of its BEV recall once the
+acceleration is a derivative of the speed. Trained on inputs rebuilt from the speed alone and degraded the way a coarser
+source delivers them (1 to 10 Hz, speed noise, rounding, short observation), the BEV vs ICE recipe reaches 84.2 drive-level
+macro-F1 at 10 Hz and 77.3 at 1 Hz with 1 km/h rounding on the held-out car models; the size class is not readable from the
+speed alone (every such model stays at the chance level).
 
 ## Paper
 
